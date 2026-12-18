@@ -1,5 +1,7 @@
 """Tests for the Devin review fixes. Each case uses a temporary local git repo."""
 import argparse
+import builtins
+import inspect
 import json
 import os
 import re
@@ -260,6 +262,81 @@ class TestSecurity(TempCase):
         self.assertEqual(shown.cmd_env.get("REGISVANISCLEUSON_SECRET"), "hunter2")
         self.assertNotIn("LD_PRELOAD", shown.cmd_env)
 
+    def test_llm_pass_env_stays_out_of_verify_setup_and_git(self):
+        repo = self.make_repo()
+        repo.commit("a.py", "x = 1\n", "by Devin")
+        os.environ["REGISVANISCLEUSON_LLM_KEY"] = "llm-secret"
+        os.environ["REGISVANISCLEUSON_VERIFY_TOKEN"] = "verify-secret"
+        setup_script = self.root / "setup_env.py"
+        verify_script = self.root / "verify_env.py"
+        llm_script = self.root / "llm_env.py"
+        setup_script.write_text(
+            "import os, pathlib, sys\n"
+            f"path = pathlib.Path({str(self.root / 'setup_seen')!r})\n"
+            "path.write_text('llm=' + str('REGISVANISCLEUSON_LLM_KEY' in os.environ)"
+            " + '\\nverify=' + str('REGISVANISCLEUSON_VERIFY_TOKEN' in os.environ))\n"
+        )
+        verify_script.write_text(
+            "import os, sys\n"
+            "leaked = 'REGISVANISCLEUSON_LLM_KEY' in os.environ\n"
+            "present = os.environ.get('REGISVANISCLEUSON_VERIFY_TOKEN') == 'verify-secret'\n"
+            "sys.exit(4 if leaked else 0 if present else 2)\n"
+        )
+        llm_script.write_text(
+            "import json, os, pathlib, sys\n"
+            "sys.stdin.read()\n"
+            f"path = pathlib.Path({str(self.root / 'llm_seen')!r})\n"
+            "path.write_text('llm=' + str(os.environ.get('REGISVANISCLEUSON_LLM_KEY') == 'llm-secret')"
+            " + '\\nverify=' + str('REGISVANISCLEUSON_VERIFY_TOKEN' in os.environ))\n"
+            "json.dump({'flagged': False, 'findings': []}, sys.stdout)\n"
+        )
+        os.environ["REGISVANISCLEUSON_LLM_CMD"] = "python3 " + shlex.quote(str(llm_script))
+        args = self.make_args(
+            repo,
+            self.root / "state",
+            verify="python3 " + shlex.quote(str(verify_script)),
+            setup_cmd="python3 " + shlex.quote(str(setup_script)),
+            pass_env="REGISVANISCLEUSON_VERIFY_TOKEN",
+            llm_pass_env="REGISVANISCLEUSON_LLM_KEY",
+        )
+        self.assertNotIn("REGISVANISCLEUSON_LLM_KEY", args.cmd_env)
+        self.assertEqual(args.cmd_env.get("REGISVANISCLEUSON_VERIFY_TOKEN"), "verify-secret")
+        self.assertEqual(args.llm_env.get("REGISVANISCLEUSON_LLM_KEY"), "llm-secret")
+        self.assertNotIn("REGISVANISCLEUSON_VERIFY_TOKEN", args.llm_env)
+        with Spy() as spy:
+            result = mod.audit_once(args)
+        self.assertTrue(result["audits"][0]["passed"], result["audits"][0])
+        self.assertEqual((self.root / "setup_seen").read_text(), "llm=False\nverify=True")
+        self.assertEqual((self.root / "llm_seen").read_text(), "llm=True\nverify=False")
+        git_envs = []
+        user_envs = []
+        llm_envs = []
+        for call_args, kwargs in spy.calls:
+            cmd = call_args[0] if call_args else kwargs.get("args")
+            env = kwargs.get("env")
+            if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "git":
+                self.assertIsInstance(env, dict)
+                git_envs.append(env)
+            elif isinstance(cmd, str) and "llm_env.py" in cmd:
+                self.assertIsInstance(env, dict)
+                llm_envs.append(env)
+            elif isinstance(cmd, str) and ("setup_env.py" in cmd or "verify_env.py" in cmd):
+                self.assertIsInstance(env, dict)
+                user_envs.append(env)
+        self.assertTrue(git_envs)
+        self.assertTrue(user_envs)
+        self.assertTrue(llm_envs)
+        for env in git_envs + user_envs:
+            self.assertNotIn("REGISVANISCLEUSON_LLM_KEY", env)
+        for env in llm_envs:
+            self.assertEqual(env.get("REGISVANISCLEUSON_LLM_KEY"), "llm-secret")
+            self.assertNotIn("REGISVANISCLEUSON_VERIFY_TOKEN", env)
+        readme = (ROOT / "README.md").read_text()
+        self.assertIn("--llm-pass-env", readme)
+        self.assertIn("REGISVANISCLEUSON_LLM_PASS_ENV", readme)
+        self.assertIn("text-only", readme)
+        self.assertIn("trusted internal", readme)
+
     def test_forbidden_git_subcommands_do_not_run(self):
         repo = self.make_repo()
         repo.commit("a.py", "x = 1\n")
@@ -368,28 +445,72 @@ class TestResilience(TempCase):
         self.assertEqual(mod._active_worktrees, [])
         self.assertIn(sha, result["audits"][0]["sha"])
 
-    def test_signals_remove_worktrees_and_are_restored(self):
+    def test_signals_defer_cleanup_and_are_restored(self):
         repo = self.make_repo()
         repo.commit("a.py", "x = 1\n")
         worktree = self.root / "detached"
         repo.git("worktree", "add", "--detach", str(worktree), "HEAD")
         mod._track_worktree(str(repo.path), str(worktree), mod.command_env([]))
+        source = inspect.getsource(mod._on_signal)
+        self.assertNotIn("subprocess", source)
+        self.assertNotIn("print(", source)
+        self.assertIn("_stop = True", source)
+        self.assertIn("SystemExit(0)", source)
         previous_term = signal.getsignal(signal.SIGTERM)
         previous_int = signal.getsignal(signal.SIGINT)
-        with self.assertRaises(SystemExit):
-            mod._on_signal(signal.SIGTERM, None)
+        calls = []
+        real_run = subprocess.run
+        real_print = builtins.print
+
+        def spy_run(*args, **kwargs):
+            calls.append("run")
+            return real_run(*args, **kwargs)
+
+        def spy_print(*args, **kwargs):
+            calls.append("print")
+            return real_print(*args, **kwargs)
+
+        subprocess.run = spy_run
+        builtins.print = spy_print
+        try:
+            with self.assertRaises(SystemExit) as caught:
+                mod._on_signal(signal.SIGTERM, None)
+        finally:
+            subprocess.run = real_run
+            builtins.print = real_print
+        self.assertEqual(caught.exception.code, 0)
+        self.assertTrue(mod._stop)
+        self.assertEqual(calls, [])
+        self.assertTrue(worktree.exists())
+        self.assertEqual(len(mod._active_worktrees), 1)
+        mod.cleanup_worktrees()
         self.assertFalse(worktree.exists())
         self.assertNotIn(str(worktree), repo.git("worktree", "list").stdout)
         self.assertEqual(mod._active_worktrees, [])
 
-        seen = {}
+        loop_tree = self.root / "loop-detached"
+        repo.git("worktree", "add", "--detach", str(loop_tree), "HEAD")
 
         def once(_args):
+            mod._track_worktree(str(repo.path), str(loop_tree), mod.command_env([]))
+            mod._on_signal(signal.SIGTERM, None)
+
+        with self.assertRaises(SystemExit) as caught:
+            mod.audit_loop(argparse.Namespace(interval=1, watch=True), sleep=lambda _seconds: None, once=once)
+        self.assertEqual(caught.exception.code, 0)
+        self.assertFalse(loop_tree.exists())
+        self.assertEqual(mod._active_worktrees, [])
+        self.assertEqual(signal.getsignal(signal.SIGTERM), previous_term)
+        self.assertEqual(signal.getsignal(signal.SIGINT), previous_int)
+
+        seen = {}
+
+        def watch_once(_args):
             seen["term"] = signal.getsignal(signal.SIGTERM)
             seen["int"] = signal.getsignal(signal.SIGINT)
             mod._stop = True
 
-        mod.audit_loop(argparse.Namespace(interval=1, watch=True), sleep=lambda _seconds: None, once=once)
+        mod.audit_loop(argparse.Namespace(interval=1, watch=True), sleep=lambda _seconds: None, once=watch_once)
         self.assertIs(seen["term"], mod._on_signal)
         self.assertIs(seen["int"], mod._on_signal)
         self.assertEqual(signal.getsignal(signal.SIGTERM), previous_term)
@@ -461,6 +582,37 @@ class TestStateAndAudit(TempCase):
         self.assertFalse((state / "audited.json").exists())
         self.assertEqual(result["audits"][0]["sha"], sha)
         self.assertNotIn("regisvaniscleuson-devin-", repo.git("worktree", "list").stdout)
+
+    def test_failed_worktree_does_not_call_the_llm(self):
+        repo = self.make_repo()
+        repo.commit("a.py", "x = 1\n", "by Devin")
+        called = self.root / "llm_called"
+        script = self.root / "should_not_run.py"
+        script.write_text(
+            "import pathlib, sys\n"
+            f"pathlib.Path({str(called)!r}).write_text('called')\n"
+            "sys.stdin.read()\n"
+            "sys.stdout.write('{\"flagged\": true, \"findings\": [\"should not run\"]}')\n"
+        )
+        os.environ["REGISVANISCLEUSON_LLM_CMD"] = "python3 " + shlex.quote(str(script))
+        state = self.root / "state"
+        args = self.make_args(repo, state)
+        real = mod.git
+
+        def wrapped(git_args, git_repo, env=None, timeout=600):
+            if list(git_args[:2]) == ["worktree", "add"]:
+                raise mod.GitError(git_args, 128, "worktree add failed")
+            return real(git_args, git_repo, env=env, timeout=timeout)
+
+        mod.git = wrapped
+        try:
+            result = mod.audit_once(args)
+        finally:
+            mod.git = real
+        self.assertFalse(result["audits"][0]["worktree_ok"])
+        self.assertIsNone(result["audits"][0]["llm_review"])
+        self.assertFalse(any(flag.startswith("llm") for flag in result["audits"][0]["flags"]))
+        self.assertFalse(called.exists())
 
     def test_setup_hook_runs_before_verify(self):
         repo = self.make_repo()

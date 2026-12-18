@@ -11,12 +11,12 @@ python regisvaniscleuson.py run    --repo R --task "..." --verify "pytest -q" [-
 python regisvaniscleuson.py ablate --repo R --task "..." --verify "pytest -q" --rules RULES.md [--state-dir DIR]
 python regisvaniscleuson.py audit  --repo R --verify "pytest -q" \
     [--watch --interval 300 --fetch --flags-file --setup-cmd CMD --state-dir DIR] \
-    [--allowed-remotes origin] [--allowed-refs refs/heads] [--pass-env NAME]
+    [--allowed-remotes origin] [--allowed-refs refs/heads] [--pass-env NAME] [--llm-pass-env NAME]
 ```
 
 `--repo` and `--verify` are required in every mode. `--task` is required for `run` and `ablate`. `--interval` must be an integer greater than 0 (default `300`).
 
-`--verify` and `--setup-cmd` are shell commands. They run with a stripped environment, not the full host environment. See [Environment variables](#environment-variables).
+`--verify` and `--setup-cmd` are shell commands. They run with a stripped environment, not the full host environment. See [Environment variables](#environment-variables). LLM credentials use `--llm-pass-env` and are not included in that environment.
 
 ## run
 
@@ -73,7 +73,7 @@ Each matching commit is checked out in a temporary detached git worktree, so the
 
 `--setup-cmd` (environment variable `REGISVANISCLEUSON_SETUP_CMD`) is an optional shell command that runs in the fresh worktree before `--verify`. Use it to create a virtualenv, install dependencies, or otherwise prepare the tree. If the setup command exits non-zero, the commit is flagged `setup failed` and `--verify` is not run. The worktree is removed after the attempt, including when setup or verify fails.
 
-`--verify` and `--setup-cmd` inherit a stripped environment: `PATH`, `HOME`, locale, and temporary-directory variables, plus any names listed in `--pass-env`. The rest of the host environment, including tokens and `LD_PRELOAD`, is not passed through.
+`--verify` and `--setup-cmd` inherit a stripped environment: `PATH`, `HOME`, locale, and temporary-directory variables, plus any names listed in `--pass-env`. The rest of the host environment, including tokens and `LD_PRELOAD`, is not passed through. Names listed only in `--llm-pass-env` are not included. Git uses this same stripped environment, so an LLM API key is not visible to `git`, `--verify`, or `--setup-cmd`.
 
 The commit is flagged when:
 
@@ -88,7 +88,7 @@ A merge commit is diffed against its first parent. A plain `git show` of a merge
 
 ### LLM review
 
-When `REGISVANISCLEUSON_LLM_CMD` is set, audit calls that command with a prompt on stdin. The prompt contains the SHA, why the commit was selected, the mechanical flags, the verify output, and the diff. The model should reply with JSON only:
+When `REGISVANISCLEUSON_LLM_CMD` is set, and the worktree for that commit was created, audit calls that command with a prompt on stdin. A failed `git worktree add` does not call the model, so a retry does not spend an LLM call until checkout works. The prompt contains the SHA, why the commit was selected, the mechanical flags, the verify output, and the diff. The model should reply with JSON only:
 
 ```json
 {"flagged": false, "findings": []}
@@ -96,11 +96,15 @@ When `REGISVANISCLEUSON_LLM_CMD` is set, audit calls that command with a prompt 
 
 Set `flagged` to true to record a finding. Each finding is stored on the audit report and added as a flag of the form `llm: <finding>`. A commit can pass `--verify` and still be flagged. If the command is unset, audit stays mechanical: `llm_review` is null and no LLM flag is added. A timeout, a non-zero exit, or unparseable text does not crash the audit. Unparseable text is stored and does not by itself flag the commit. A non-zero LLM exit adds the flag `llm review failed`.
 
+`REGISVANISCLEUSON_LLM_CMD` should stay text-only: read the prompt on stdin and print a review. It should not apply patches, push, or run repository hooks. Watch mode checks out commits and runs `--setup-cmd` and `--verify` there, so point it at trusted internal repositories and allowlisted refs.
+
+The LLM process gets the stripped base environment plus `--llm-pass-env` (environment variable `REGISVANISCLEUSON_LLM_PASS_ENV`). That list is not given to `--verify`, `--setup-cmd`, or git. Put model API keys there, not in `--pass-env`. A name that both the tests and the model need must be listed in both flags. `--pass-env` is not copied into the LLM process.
+
 ### Watch loop
 
 - `--watch` keeps scanning until Ctrl+C, SIGINT, or SIGTERM.
 - `--interval SECONDS` is the pause between scans. It must be greater than 0. The default is `300`.
-- On SIGINT or SIGTERM the process removes any temporary detached worktree and exits.
+- On SIGINT or SIGTERM the handler sets a stop flag and raises `SystemExit`. It does not spawn a process and it does not print. The watch loop's `finally` block then removes any temporary detached worktree.
 - A `subprocess.TimeoutExpired`, a non-zero git exit, or corrupt JSON is logged. `--watch` continues on the next interval instead of exiting. One-shot audit (no `--watch`) returns a non-zero status for those errors when they abort the pass.
 - Corrupt `audited.json`, `failures.json`, or `devin-flags.json` is moved aside (same name plus `.bad-<timestamp>`) and treated as empty so the watcher can continue.
 - A commit is written to `audited.json` only after `git worktree add` succeeds. A failed worktree add, a git error, or a timeout is left unrecorded so a later pass can retry it.
@@ -138,11 +142,12 @@ That is the following forms:
 | `REGISVANISCLEUSON_SETUP_CMD` | Default for `--setup-cmd`. |
 | `REGISVANISCLEUSON_ALLOWED_REMOTES` | Default for `--allowed-remotes`. Default value: `origin`. |
 | `REGISVANISCLEUSON_ALLOWED_REFS` | Default for `--allowed-refs`. Default value: `refs/heads`. |
-| `REGISVANISCLEUSON_PASS_ENV` | Comma-separated variable names copied into the stripped environment. Same as `--pass-env`. |
+| `REGISVANISCLEUSON_PASS_ENV` | Comma-separated variable names copied into the environment for git, `--verify`, and `--setup-cmd`. Same as `--pass-env`. Not copied into the LLM process. |
+| `REGISVANISCLEUSON_LLM_PASS_ENV` | Comma-separated variable names copied only into the LLM process. Same as `--llm-pass-env`. Never given to git, `--verify`, or `--setup-cmd`. |
 
-`--pass-env` (and `REGISVANISCLEUSON_PASS_ENV`) accepts names that match `[A-Za-z_][A-Za-z0-9_]*`. The stripped environment always keeps `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_ALL`, `LC_CTYPE`, `LC_MESSAGES`, `TMPDIR`, `TEMP`, `TMP`, `SHELL`, and `PYTHONIOENCODING` when they are already set. `PATH` falls back to `/usr/bin:/bin` when it is missing. Names not on that list, and not passed through, are dropped. That includes API tokens and `LD_PRELOAD`.
+`--pass-env` and `--llm-pass-env` accept names that match `[A-Za-z_][A-Za-z0-9_]*`. Both environments keep `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_ALL`, `LC_CTYPE`, `LC_MESSAGES`, `TMPDIR`, `TEMP`, `TMP`, `SHELL`, and `PYTHONIOENCODING` when they are already set. `PATH` falls back to `/usr/bin:/bin` when it is missing. Names not on that list, and not passed through on the matching flag, are dropped. That includes API tokens and `LD_PRELOAD`.
 
-The LLM command uses the same stripped environment. Put an API key or token name in `--pass-env` when the command needs it.
+Put a model API key in `--llm-pass-env`. Putting it in `--pass-env` would expose it to untrusted code from a checked-out commit, and it would still not be visible to `llm()`.
 
 ## Reports and state
 

@@ -24,25 +24,29 @@ SUPPRESSIONS, record_failure(), suggest_check(), write_report(), and llm() when 
 - Git commands are argument lists (shell=False). Markers, worktree paths, commit SHAs, and refs are never
   interpolated into a shell string.
 - --verify and --setup-cmd are user shell commands. They inherit a stripped environment, plus names listed
-  in --pass-env / REGISVANISCLEUSON_PASS_ENV.
+  in --pass-env / REGISVANISCLEUSON_PASS_ENV. Names in --llm-pass-env / REGISVANISCLEUSON_LLM_PASS_ENV
+  are copied only into the LLM process, never into --verify, --setup-cmd, or git.
 - Flags: tests fail, setup fails, added lines match SUPPRESSIONS, a known failure signature from failures.json
   shows up, or the LLM review sets flagged to true.
 - State lives outside the target repo, under --state-dir (default: $XDG_STATE_HOME/regisvaniscleuson or
   ~/.local/state/regisvaniscleuson). Files: audited.json, failures.json, devin-flags.json, report-*.json.
 - A commit is not written to audited.json when "git worktree add" fails.
 - Merge commits are diffed against the first parent so a clean merge is not an empty patch.
-- SIGINT and SIGTERM remove temporary worktrees. --interval must be greater than 0.
+- SIGINT and SIGTERM set a stop flag and exit. The watch loop's finally block removes temporary worktrees.
+  --interval must be greater than 0.
 - The watcher keeps running after a timeout, a transient git error, or corrupt JSON.
 - Never merges, pushes, rejects, or edits Devin's branches. No gh client and no HTTP API calls.
 
-LLM is pluggable: REGISVANISCLEUSON_LLM_CMD is a shell command that reads a prompt on stdin and prints a reply.
-The prompt is not concatenated into the command string. Without that variable, run/ablate stay offline and
-audit stays mechanical.
+LLM is pluggable: REGISVANISCLEUSON_LLM_CMD is a text-only shell command that reads a prompt on stdin and
+prints a reply. The prompt is not concatenated into the command string. Credentials for that command belong
+in --llm-pass-env, which is not shared with git or with commands that run inside a checked-out commit.
+Without that variable, run/ablate stay offline and audit stays mechanical. A failed worktree add does not
+call the LLM, so a retry does not spend a model call until checkout works.
 Usage: python regisvaniscleuson.py run    --repo R --task "..." --verify "pytest -q" [--rules RULES.md] [--state-dir DIR]
        python regisvaniscleuson.py ablate --repo R --task "..." --verify "pytest -q" --rules RULES.md [--state-dir DIR]
        python regisvaniscleuson.py audit  --repo R --verify "pytest -q" [--watch --interval 300 --fetch]
            [--flags-file] [--setup-cmd CMD] [--state-dir DIR]
-           [--allowed-remotes origin] [--allowed-refs refs/heads] [--pass-env NAME]
+           [--allowed-remotes origin] [--allowed-refs refs/heads] [--pass-env NAME] [--llm-pass-env NAME]
 """
 import argparse
 import hashlib
@@ -115,11 +119,12 @@ def restore_signals():
 
 
 def _on_signal(signum, frame):
-    """Drop detached worktrees, then exit. Raised so the watch loop cannot continue."""
+    """Stop the watch loop. The caller's finally block removes worktrees.
+
+    This handler only sets a flag and exits, because a signal can interrupt other calls.
+    """
     global _stop
     _stop = True
-    cleanup_worktrees()
-    print("stopped")
     raise SystemExit(0)
 
 
@@ -226,7 +231,7 @@ def safe_markers(value):
 
 
 def command_env(pass_env):
-    """Environment for --verify, --setup-cmd, and the LLM command. Host secrets stay out."""
+    """Stripped environment plus an explicit name list. Host secrets stay out unless listed."""
     env = {}
     for key in KEPT_ENV:
         if key in os.environ and os.environ[key] != "":
@@ -416,7 +421,7 @@ def apply_diff(repo, diff, env, reverse=False):
         patch.unlink(missing_ok=True)
 
 
-def attempt(task, repo, verify_cmd, rules, hits, spec, state, state_dir, env):
+def attempt(task, repo, verify_cmd, rules, hits, spec, state, state_dir, env, llm_env):
     feedback = ""
     try:
         for n in range(1, MAX_ATTEMPTS + 1):
@@ -426,7 +431,7 @@ def attempt(task, repo, verify_cmd, rules, hits, spec, state, state_dir, env):
                 f"\n{feedback}\nReply with only a unified diff."
             )
             try:
-                diff = llm(prompt, env) or ""
+                diff = llm(prompt, llm_env) or ""
             except (RuntimeError, subprocess.TimeoutExpired, OSError) as exc:
                 state["attempts"].append({"n": n, "applied": False, "out": str(exc)[:500]})
                 feedback = f"LLM failed:\n{exc}"
@@ -525,7 +530,7 @@ def run(a, rules_text):
     hits = scan_copyable(a.repo)
     state = {"task": a.task, "copyable_examples": hits, "attempts": []}
     try:
-        spec = evidence_spec(a.task, state, a.cmd_env)
+        spec = evidence_spec(a.task, state, a.llm_env)
     except (RuntimeError, subprocess.TimeoutExpired, OSError) as exc:
         state["evidence_spec"] = None
         state["llm_error"] = str(exc)[:500]
@@ -537,7 +542,7 @@ def run(a, rules_text):
         state["passed"] = False
         return False, state
     state["passed"] = attempt(
-        a.task, a.repo, a.verify, rules_text, hits, spec, state, a.state_dir, a.cmd_env
+        a.task, a.repo, a.verify, rules_text, hits, spec, state, a.state_dir, a.cmd_env, a.llm_env
     )
     state["check_proposals"] = suggest_check(a.state_dir)
     return state["passed"], state
@@ -722,7 +727,7 @@ def failure_result(sha, reasons, exc):
     }
 
 
-def audit_commit(repo, sha, reasons, verify_cmd, state_dir, env, setup_cmd=None):
+def audit_commit(repo, sha, reasons, verify_cmd, state_dir, env, setup_cmd=None, llm_env=None):
     """Test one sha in a throwaway worktree and decide whether to flag it."""
     diff = commit_diff(repo, sha, env)
     added = added_lines(diff)
@@ -790,7 +795,11 @@ def audit_commit(repo, sha, reasons, verify_cmd, state_dir, env, setup_cmd=None)
     }
     if setup_cmd:
         result["setup"] = setup_out
-    attach_llm_review(result, env)
+    # A failed checkout is retried. Do not spend an LLM call until the worktree exists.
+    if worktree_ok:
+        attach_llm_review(result, command_env([]) if llm_env is None else llm_env)
+    else:
+        result["llm_review"] = None
     return result
 
 
@@ -822,7 +831,8 @@ def audit_once(a):
     for sha, reasons in todo.items():
         try:
             res = audit_commit(
-                a.repo, sha, reasons, a.verify, a.state_dir, a.cmd_env, setup_cmd=a.setup_cmd
+                a.repo, sha, reasons, a.verify, a.state_dir, a.cmd_env,
+                setup_cmd=a.setup_cmd, llm_env=a.llm_env,
             )
         except (GitError, subprocess.TimeoutExpired, OSError, ValueError, json.JSONDecodeError) as exc:
             res = failure_result(sha, reasons, exc)
@@ -887,6 +897,10 @@ def audit_loop(a, sleep=time.sleep, once=None):
     except KeyboardInterrupt:
         print("stopped")
         return 0
+    except SystemExit:
+        # The signal handler only sets _stop and raises. Say so here, then let finally clean up.
+        print("stopped")
+        raise
     finally:
         cleanup_worktrees()
         restore_signals()
@@ -932,6 +946,10 @@ def build_parser():
         default=os.environ.get("REGISVANISCLEUSON_ALLOWED_REFS", "refs/heads"),
     )
     parser.add_argument("--pass-env", default=os.environ.get("REGISVANISCLEUSON_PASS_ENV", ""))
+    parser.add_argument(
+        "--llm-pass-env",
+        default=os.environ.get("REGISVANISCLEUSON_LLM_PASS_ENV", ""),
+    )
     return parser
 
 
@@ -951,6 +969,7 @@ def prepare(a):
         a.remotes = [check_remote(remote) for remote in split_csv(a.allowed_remotes)]
         a.markers = safe_markers(a.devin_markers)
         a.pass_env_list = [check_env_name(name) for name in split_csv(a.pass_env)]
+        a.llm_pass_env_list = [check_env_name(name) for name in split_csv(getattr(a, "llm_pass_env", ""))]
     except ValueError as exc:
         raise SystemExit(str(exc))
     if not a.refs:
@@ -958,7 +977,9 @@ def prepare(a):
     if a.fetch and not a.remotes:
         raise SystemExit("--fetch requires at least one allowlisted remote")
     a.state_dir = resolve_state_dir(a.repo, a.state_dir)
+    # cmd_env is for git, --verify, and --setup-cmd. llm_env is only for llm().
     a.cmd_env = command_env(a.pass_env_list)
+    a.llm_env = command_env(a.llm_pass_env_list)
     if a.setup_cmd is not None and not str(a.setup_cmd).strip():
         a.setup_cmd = None
     return a
